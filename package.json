@@ -1,0 +1,25 @@
+{
+  "name": "copilot-zh",
+  "version": "1.8.0",
+  "private": true,
+  "type": "module",
+  "description": "Unofficial runtime Simplified Chinese localization for the GitHub Copilot desktop app",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/launcher.ts",
+    "inject": "node src/injector.ts",
+    "check": "tsc --noEmit",
+    "test": "node --test",
+    "validate": "node scripts/validate-dict.mjs",
+    "extract": "node scripts/extract-strings.mjs",
+    "translate": "node scripts/translate.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "happy-dom": "^21.0.0",
+    "typescript": "^5.7.0"
+  }
+}

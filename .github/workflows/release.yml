@@ -1,0 +1,353 @@
+name: Release
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '可选：指定上游版本（如 1.8.0）；留空则使用 github/app 最新 Release'
+        type: string
+        required: false
+        default: ''
+      force:
+        description: '强制重新构建并覆盖已有 Release 资产'
+        type: boolean
+        required: false
+        default: false
+      skip_llm:
+        description: '跳过 LLM 生成与校对'
+        type: boolean
+        required: false
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'dict/**'
+      - 'scripts/**'
+      - 'installer/**'
+      - 'launcher/**'
+      - 'docs/**'
+      - 'tests/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'README.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve upstream version and release state
+        id: plan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_FORCE: ${{ inputs.force }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inputVersion = "$env:INPUT_VERSION".Trim()
+          if ($inputVersion) {
+            $version = $inputVersion -replace '^[vV]', ''
+          } else {
+            $tagName = gh release view --repo github/app --json tagName --jq .tagName
+            if ($LASTEXITCODE -ne 0 -or -not $tagName) { throw '无法解析 github/app 最新 Release 版本' }
+            $version = "$tagName".Trim() -replace '^[vV]', ''
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:[-.+][0-9A-Za-z.-]+)?$') { throw "非法版本号：$version" }
+          $force = "$env:INPUT_FORCE" -eq 'true'
+          $releaseExists = $false
+          $existing = gh release view "zh-$version" --repo "$env:GITHUB_REPOSITORY" --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0 -and $existing) { $releaseExists = $true }
+          $skipAll = ($releaseExists -and -not $force -and "$env:EVENT_NAME" -eq 'schedule')
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_exists=$($releaseExists.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "force=$($force.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "skip_all=$($skipAll.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "version=$version release_exists=$releaseExists force=$force skip_all=$skipAll"
+
+      - name: Download official installer and extract github.exe
+        id: official
+        if: steps.plan.outputs.skip_all != 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "$env:APP_VERSION"
+          New-Item -ItemType Directory -Force -Path dist/official | Out-Null
+          $tags = @("v$version", $version) | Select-Object -Unique
+          $asset = $null
+          $tag = $null
+          foreach ($t in $tags) {
+            $json = gh api "repos/github/app/releases/tags/$t" 2>$null
+            if ($LASTEXITCODE -eq 0 -and $json) {
+              $rel = $json | ConvertFrom-Json
+              $candidate = $rel.assets | Where-Object { $_.name -eq 'GitHub-Copilot-windows-x64-setup.exe' } | Select-Object -First 1
+              if ($candidate) { $asset = $candidate; $tag = $t; break }
+            }
+          }
+          if (-not $asset) { throw "未找到上游官方资产（版本 $version）" }
+          $url = $asset.browser_download_url
+          if (-not $url) { $url = "https://github.com/github/app/releases/download/$tag/GitHub-Copilot-windows-x64-setup.exe" }
+          $setupPath = Join-Path (Get-Location) 'dist/official/official-setup.exe'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer\download-official.ps1 -Url $url -OutFile $setupPath
+          if ($LASTEXITCODE -ne 0) { throw "下载官方安装包失败：$LASTEXITCODE" }
+          $hash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($asset.digest -match '^sha256:([0-9a-fA-F]+)$') {
+            $expected = $Matches[1].ToLowerInvariant()
+            if ($hash -ne $expected) { throw "官方安装包 SHA-256 不一致：got $hash expected $expected" }
+            Write-Host "official installer SHA-256 verified: $hash"
+          } else {
+            Write-Warning '上游资产未提供 digest；依赖 GitHub, Inc. 数字签名校验'
+          }
+
+          $extractDir = Join-Path (Get-Location) 'dist/official/extracted'
+          $githubExe = $null
+          $sevenZip = @('C:\Program Files\7-Zip\7z.exe', 'C:\Program Files (x86)\7-Zip\7z.exe') |
+            Where-Object { Test-Path -LiteralPath $_ } |
+            Select-Object -First 1
+          if (-not $sevenZip) {
+            $found7z = Get-Command 7z -ErrorAction SilentlyContinue
+            if ($found7z) { $sevenZip = $found7z.Source }
+          }
+          if ($sevenZip) {
+            try {
+              Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+              New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+              & $sevenZip x $setupPath "-o$extractDir" -y | Out-Null
+              $candidate = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter github.exe -File -ErrorAction SilentlyContinue |
+                Sort-Object Length -Descending |
+                Select-Object -First 1
+              if ($candidate -and $candidate.Length -gt 100MB) {
+                $githubExe = $candidate.FullName
+                Write-Host "使用 7-Zip 解包得到 github.exe：$($candidate.Length) bytes"
+              }
+            } catch {
+              Write-Warning "7-Zip 解包失败：$($_.Exception.Message)"
+            }
+          }
+          if (-not $githubExe) {
+            Write-Host '回退：静默安装官方安装包到 runner 的 %LOCALAPPDATA%...'
+            $proc = Start-Process -FilePath $setupPath -ArgumentList '/S' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "官方安装包静默安装失败：$($proc.ExitCode)" }
+            $installed = Join-Path $env:LOCALAPPDATA 'Programs\GitHub Copilot\github.exe'
+            if (-not (Test-Path -LiteralPath $installed)) { throw "未找到官方程序：$installed" }
+            $githubExe = $installed
+          }
+          if (-not $githubExe -or -not (Test-Path -LiteralPath $githubExe)) { throw '未找到 github.exe' }
+          $size = (Get-Item -LiteralPath $githubExe).Length
+          if ($size -lt 100MB) { throw "github.exe 体积异常：$size bytes" }
+          Write-Host "github.exe: $githubExe ($([math]::Round($size / 1MB, 1)) MB)"
+          "exe=$githubExe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Extract UI string candidates
+        if: steps.plan.outputs.skip_all != 'true'
+        shell: pwsh
+        env:
+          EXE_PATH: ${{ steps.official.outputs.exe }}
+        run: |
+          node scripts/extract-strings.mjs --exe "$env:EXE_PATH" --out dist/candidates.json --include-attrs
+
+      - name: LLM translate and proofread
+        if: steps.plan.outputs.skip_all != 'true'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.plan.outputs.version }}
+          INPUT_SKIP_LLM: ${{ inputs.skip_llm }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+        run: |
+          if ("$env:INPUT_SKIP_LLM" -eq 'true') {
+            New-Item -ItemType Directory -Force -Path dist | Out-Null
+            $summary = @{
+              appVersion = "$env:APP_VERSION"
+              generatedAt = (Get-Date).ToUniversalTime().ToString('o')
+              skippedReason = 'skip_llm=true'
+              pending = 0; added = 0; proofreadChanged = 0; skipped = 0; failedBatches = 0; batches = 0; proofreadBatches = 0
+            }
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/llm-summary.json'), ($summary | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host 'skip_llm=true，跳过 LLM 生成与校对。'
+          } else {
+            node scripts/translate.mjs --dict dict/zh-CN.json --candidates dist/candidates.json --app-version "$env:APP_VERSION" --summary dist/llm-summary.json
+            if ($LASTEXITCODE -ne 0) { throw "translate.mjs 异常退出：$LASTEXITCODE" }
+          }
+
+      - name: Validate dictionary
+        if: steps.plan.outputs.skip_all != 'true'
+        run: node scripts/validate-dict.mjs
+
+      - name: Check dictionary changes and publish decision
+        id: publish
+        if: steps.plan.outputs.skip_all != 'true'
+        shell: pwsh
+        env:
+          RELEASE_EXISTS: ${{ steps.plan.outputs.release_exists }}
+          FORCE: ${{ steps.plan.outputs.force }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $changed = git status --porcelain -- dict/zh-CN.json
+          $dictChanged = [bool]$changed
+          $shouldPublish = ($env:RELEASE_EXISTS -ne 'true') -or ($env:FORCE -eq 'true') -or $dictChanged
+          "dict_changed=$($dictChanged.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_publish=$($shouldPublish.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "dict_changed=$dictChanged should_publish=$shouldPublish"
+
+      - name: Commit dictionary update
+        if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.dict_changed == 'true'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add dict/zh-CN.json
+          git commit -m "chore(dict): 适配 GitHub Copilot $env:APP_VERSION 的词典更新"
+          git push origin HEAD:main
+
+      - name: Ensure NSIS
+        if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.should_publish == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $paths = @('C:\Program Files (x86)\NSIS\makensis.exe', 'C:\Program Files\NSIS\makensis.exe')
+          $found = ($paths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
+          if (-not $found) {
+            $cmd = Get-Command makensis -ErrorAction SilentlyContinue
+            if ($cmd) { $found = $cmd.Source }
+          }
+          if (-not $found) {
+            Write-Host '安装 NSIS...'
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "安装 NSIS 失败：$LASTEXITCODE" }
+          } else {
+            Write-Host "使用 NSIS：$found"
+          }
+
+      - name: Build release installer
+        if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Version "$env:APP_VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "构建安装包失败：$LASTEXITCODE" }
+          $exe = "dist/release/copilot-zh-setup-$env:APP_VERSION.exe"
+          $sha = "$exe.sha256"
+          $dict = 'dist/release/zh-CN.json'
+          foreach ($f in @($exe, $sha, $dict)) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "缺少构建产物：$f" }
+          }
+          $expected = (Get-Content -Raw -Encoding ASCII -LiteralPath $sha).Trim().Split(' ')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "安装包 SHA-256 sidecar 不一致：$expected vs $actual" }
+          Get-ChildItem -LiteralPath dist/release -File | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Prepare release notes
+        if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dict = Get-Content -Raw -Encoding UTF8 dict/zh-CN.json | ConvertFrom-Json
+          $counts = $dict.meta.counts
+          $llmText = '未运行'
+          if (Test-Path -LiteralPath 'dist/llm-summary.json') {
+            $s = Get-Content -Raw -Encoding UTF8 dist/llm-summary.json | ConvertFrom-Json
+            if ($s.skippedReason) {
+              $llmText = "未调用 LLM（$($s.skippedReason)）"
+            } else {
+              $llmText = "新增 $($s.added) 条，校对修改 $($s.proofreadChanged) 条，跳过 $($s.skipped) 条，失败批次 $($s.failedBatches)（模型：$($s.model)）"
+            }
+          }
+          $notes = @'
+          # GitHub Copilot 中文版 __VERSION__
+
+          > 非官方项目，与 GitHub, Inc. 无关。本 Release 不包含、不分发官方程序本体。
+
+          ## 适配信息
+          - 上游版本：github/app v__VERSION__
+          - 词典：__TEXTS__ 条精确文本、__PATTERNS__ 条正则、__ATTRS__ 条属性、__ATTRPATTERNS__ 条属性正则、__WHOLETEXTS__ 条整句
+          - LLM 生成/校对：__LLM__
+
+          ## 资产
+          - copilot-zh-setup-__VERSION__.exe：NSIS 安装包（安装时自动下载官方安装包并校验 GitHub, Inc. 签名）
+          - copilot-zh-setup-__VERSION__.exe.sha256：安装包 SHA-256
+          - zh-CN.json：简体中文词典
+
+          ## 安装说明
+          1. 先从系统托盘完全退出 GitHub Copilot。
+          2. 运行 copilot-zh-setup-__VERSION__.exe，安装器会下载并静默安装官方程序，再部署汉化运行时。
+          3. 从开始菜单启动 Copilot 快捷方式。
+
+          卸载：Windows 设置 → 应用 → GitHub Copilot 中文版；卸载器只移除汉化运行时，不卸载官方 Copilot。
+
+          ## 说明
+          汉化运行时通过本机回环 WebView2 调试端口注入翻译脚本，不修改官方 github.exe 或数字签名；详见仓库 README。
+          '@
+          $notes = $notes.Replace('__VERSION__', "$env:APP_VERSION")
+          $notes = $notes.Replace('__TEXTS__', "$($counts.texts)")
+          $notes = $notes.Replace('__PATTERNS__', "$($counts.patterns)")
+          $notes = $notes.Replace('__ATTRS__', "$($counts.attrs)")
+          $notes = $notes.Replace('__ATTRPATTERNS__', "$($counts.attrPatterns)")
+          $notes = $notes.Replace('__WHOLETEXTS__', "$($counts.wholeTexts)")
+          $notes = $notes.Replace('__LLM__', $llmText)
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/release-notes.md'), $notes, $utf8)
+
+      - name: Publish GitHub Release
+        if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_EXISTS: ${{ steps.plan.outputs.release_exists }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "zh-$env:APP_VERSION"
+          $assets = @(
+            "dist/release/copilot-zh-setup-$env:APP_VERSION.exe",
+            "dist/release/copilot-zh-setup-$env:APP_VERSION.exe.sha256",
+            'dist/release/zh-CN.json'
+          )
+          if ($env:RELEASE_EXISTS -eq 'true') {
+            gh release upload $tag @assets --clobber --repo "$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败：$LASTEXITCODE" }
+            gh release edit $tag --notes-file dist/release-notes.md --repo "$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit 失败：$LASTEXITCODE" }
+          } else {
+            gh release create $tag @assets --title "GitHub Copilot 中文版 $env:APP_VERSION" --notes-file dist/release-notes.md --repo "$env:GITHUB_REPOSITORY"
+            if ($LASTEXITCODE -ne 0) { throw "gh release create 失败：$LASTEXITCODE" }
+          }
+          gh release view $tag --repo "$env:GITHUB_REPOSITORY" --json tagName,assets

@@ -1,0 +1,17 @@
+[package]
+name = "copilot-zh-launcher"
+version = "1.8.0"
+edition = "2021"
+description = "Hidden launcher for the copilot-zh runtime"
+license = "MIT"
+
+[[bin]]
+name = "launcher"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

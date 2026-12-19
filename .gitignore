@@ -1,1 +1,9 @@
+node_modules/
+dist/
+launcher/target/
+*.log
+*.part
 .DS_Store
+Thumbs.db
+.env
+.env.*
