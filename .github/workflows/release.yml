@@ -91,6 +91,7 @@ jobs:
           "force=$($force.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "skip_all=$($skipAll.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "version=$version release_exists=$releaseExists force=$force skip_all=$skipAll"
+          exit 0
 
       - name: Download official installer and extract github.exe
         id: official
@@ -167,6 +168,7 @@ jobs:
           if ($size -lt 100MB) { throw "github.exe 体积异常：$size bytes" }
           Write-Host "github.exe: $githubExe ($([math]::Round($size / 1MB, 1)) MB)"
           "exe=$githubExe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
 
       - name: Extract UI string candidates
         if: steps.plan.outputs.skip_all != 'true'
@@ -220,6 +222,7 @@ jobs:
           "dict_changed=$($dictChanged.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "should_publish=$($shouldPublish.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "dict_changed=$dictChanged should_publish=$shouldPublish"
+          exit 0
 
       - name: Commit dictionary update
         if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.dict_changed == 'true'
@@ -252,6 +255,7 @@ jobs:
           } else {
             Write-Host "使用 NSIS：$found"
           }
+          exit 0
 
       - name: Build release installer
         if: steps.plan.outputs.skip_all != 'true' && steps.publish.outputs.should_publish == 'true'
@@ -351,3 +355,4 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "gh release create 失败：$LASTEXITCODE" }
           }
           gh release view $tag --repo "$env:GITHUB_REPOSITORY" --json tagName,assets
+          exit 0
